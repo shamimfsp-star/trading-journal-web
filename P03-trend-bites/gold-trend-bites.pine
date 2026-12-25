@@ -1,0 +1,265 @@
+//@version=6
+// =====================================================================
+// Gold Trend Bites — Shamim-এর setup (Trade Bites ধাঁচ + Trend + ADX)
+// ---------------------------------------------------------------------
+// নিয়ম (backtest report অনুযায়ী হুবহু):
+//  - বড় timeframe (1h) EMA50 > EMA200 = uptrend  -> শুধু BUY (support zone)
+//  - বড় timeframe (1h) EMA50 < EMA200 = downtrend -> শুধু SELL (resistance zone)
+//  - 1h ADX: Gold >= 35, BTC >= 30 (এর নিচে trade নয়, sideways-এ loss হয়)
+//  - Zone: Gold 15m pivot 3/1, BTC 15m pivot 3/3 (Auto), শেষ দুটি pivot high/low, দূরত্ব <= 1x HTF ATR হলে valid
+//  - Entry: zone ছুঁয়ে rejection/engulfing candle close হলে
+//  - SL: zone-এর বাইরে + 0.2x chart ATR buffer | TP: RR অনুযায়ী (Gold 1:2, BTC 1:4)
+//  - Zone একবার ব্যবহার হলে নতুন pivot না আসা পর্যন্ত আর নয়
+//  - Zone ভেঙে close (0.5x HTF ATR বাইরে) হলে ওই zone বাতিল
+// Chart timeframe: 15m (সেরা backtest ফল), 5m-এও চলবে।
+// Repaint নেই: সব HTF মান সম্পূর্ণ (closed) bar থেকে নেওয়া, signal candle close-এ।
+// =====================================================================
+strategy("P03 Trend Bites", overlay = true,
+     process_orders_on_close = true, pyramiding = 0,
+     initial_capital = 1000, currency = currency.USD,
+     commission_type = strategy.commission.percent, commission_value = 0.02,
+     slippage = 2, margin_long = 1, margin_short = 1,
+     max_labels_count = 500, max_lines_count = 500, max_boxes_count = 50)
+// নোট: commission/slippage Pine-এর নিয়মে strategy() ঘোষণায় const দিতে হয়,
+// input panel-এ দেওয়া যায় না। বদলাতে চাইলে Strategy Tester > Properties থেকে বদলান।
+
+// ---------------- Input settings ----------------
+grpMain  = "১. মূল সেটিং"
+grpZone  = "২. Zone সেটিং"
+grpTrend = "৩. Trend + ADX (বড় timeframe)"
+grpRisk  = "৪. Risk / Session"
+grpShow  = "৫. Chart-এ দেখানো"
+
+symType   = input.string("Auto", "Symbol type (Auto না ধরলে Gold/BTC বেছে দিন)", options = ["Auto", "Gold", "BTC", "Other"], group = grpMain)
+goldRR    = input.float(2.0, "Gold Risk:Reward (1:X)", minval = 0.5, step = 0.5, group = grpMain)
+btcRR     = input.float(4.0, "BTC Risk:Reward (1:X)", minval = 0.5, step = 0.5, group = grpMain)
+otherRR   = input.float(2.0, "Other symbol Risk:Reward (1:X)", minval = 0.5, step = 0.5, group = grpMain)
+goldEnableBuy = input.bool(false, "Gold BUY চালু (বন্ধ = শুধু SELL, সেরা result)", group = grpMain)
+btcEnableBuy  = input.bool(true, "BTC BUY চালু", group = grpMain)
+enableSell = input.bool(true, "SELL চালু (downtrend-এ)", group = grpMain)
+
+zoneTF    = input.timeframe("15", "Zone timeframe (HTF) — Gold/BTC দুটোই 15m", group = grpZone)
+pivotLeft  = input.int(3, "Pivot left bars", minval = 1, group = grpZone)
+pivotRight = input.int(1, "Pivot right bars — Auto: Gold 1, BTC 3 (হাতে বদলালে Auto বন্ধ করো)", minval = 1, group = grpZone)
+useAutoPivot = input.bool(true, "Pivot Auto (Gold 1, BTC 3)", group = grpZone)
+tolerance  = input.float(1.0, "দুটি pivot-এর সর্বোচ্চ দূরত্ব (x HTF ATR)", minval = 0.1, step = 0.1, group = grpZone)
+padding    = input.float(0.3, "Zone padding (x HTF ATR)", minval = 0.0, step = 0.1, group = grpZone)
+breakMult  = input.float(0.5, "Zone break threshold (x HTF ATR বাইরে close)", minval = 0.0, step = 0.1, group = grpZone)
+wickRatio  = input.float(0.4, "Min rejection wick ratio", minval = 0.0, maxval = 1.0, step = 0.05, group = grpZone)
+slBuffer   = input.float(0.2, "SL buffer (x chart ATR)", minval = 0.0, step = 0.05, group = grpZone)
+atrLen     = input.int(14, "ATR length", minval = 1, group = grpZone)
+
+trendTF    = input.timeframe("60", "Trend timeframe (বড় timeframe)", group = grpTrend)
+emaFastLen = input.int(50, "Trend EMA fast", minval = 1, group = grpTrend)
+emaSlowLen = input.int(200, "Trend EMA slow", minval = 1, group = grpTrend)
+useTrend   = input.bool(true, "Trend direction filter চালু", group = grpTrend)
+useAdx     = input.bool(true, "ADX filter চালু", group = grpTrend)
+adxLen     = input.int(14, "ADX length", minval = 1, group = grpTrend)
+goldAdxMin = input.float(35.0, "Gold ADX সর্বনিম্ন", minval = 0.0, step = 1.0, group = grpTrend)
+btcAdxMin  = input.float(30.0, "BTC ADX সর্বনিম্ন", minval = 0.0, step = 1.0, group = grpTrend)
+
+riskPct    = input.float(1.0, "প্রতি trade-এ risk (% equity)", minval = 0.1, step = 0.1, group = grpRisk)
+useSession = input.bool(false, "Session filter চালু", group = grpRisk)
+btcNoLondon = input.bool(true, "BTC London session (11-16 Riyadh) trade বন্ধ", group = grpRisk)
+goldEngulfOnly = input.bool(true, "Gold শুধু engulfing candle-এ entry", group = grpRisk)
+sessInput  = input.session("0500-0100", "Session (Riyadh সময়)", group = grpRisk)
+
+showZones  = input.bool(false, "Zone box দেখাও", group = grpShow)
+showLevels = input.bool(true, "Entry/SL/TP line + label দেখাও", group = grpShow)
+showTable  = input.bool(true, "Trend/ADX table দেখাও", group = grpShow)
+
+// ---------------- Symbol চেনা ----------------
+nameU    = str.upper(syminfo.ticker + " " + syminfo.tickerid + " " + syminfo.description)
+goldAuto = str.contains(nameU, "XAU") or str.contains(nameU, "GOLD") or str.contains(nameU, "PAXG")
+btcAuto  = (str.contains(nameU, "BTC") or str.contains(nameU, "BITCOIN")) and not goldAuto
+isGold   = symType == "Gold" or (symType == "Auto" and goldAuto)
+isBtc    = symType == "BTC" or (symType == "Auto" and btcAuto)
+rr       = isGold ? goldRR : isBtc ? btcRR : otherRR
+adxMin   = isGold ? goldAdxMin : isBtc ? btcAdxMin : goldAdxMin
+pivotRightEff = useAutoPivot ? (isBtc ? 3 : 1) : pivotRight
+
+// ---------------- বড় timeframe: Trend + ADX ----------------
+// [1] shift = শুধু সম্পূর্ণ (closed) HTF bar, তাই repaint/lookahead নেই।
+f_emaFast() => ta.ema(close, emaFastLen)[1]
+f_emaSlow() => ta.ema(close, emaSlowLen)[1]
+f_adx() =>
+    [diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxLen)
+    adxVal[1]
+emaFastH = request.security(syminfo.tickerid, trendTF, f_emaFast(), lookahead = barmerge.lookahead_off)
+emaSlowH = request.security(syminfo.tickerid, trendTF, f_emaSlow(), lookahead = barmerge.lookahead_off)
+adxH     = request.security(syminfo.tickerid, trendTF, f_adx(), lookahead = barmerge.lookahead_off)
+
+upTrend   = not na(emaFastH) and not na(emaSlowH) and emaFastH > emaSlowH
+downTrend = not na(emaFastH) and not na(emaSlowH) and emaFastH < emaSlowH
+adxOk     = not useAdx or (not na(adxH) and adxH >= adxMin)
+
+// ---------------- Zone: HTF pivot ----------------
+f_pivHigh() => ta.pivothigh(high, pivotLeft, pivotRightEff)[1]
+f_pivLow()  => ta.pivotlow(low, pivotLeft, pivotRightEff)[1]
+f_atrH()    => ta.atr(atrLen)[1]
+f_htTime()  => time[1]
+pivHigh = request.security(syminfo.tickerid, zoneTF, f_pivHigh(), lookahead = barmerge.lookahead_off)
+pivLow  = request.security(syminfo.tickerid, zoneTF, f_pivLow(), lookahead = barmerge.lookahead_off)
+atrH    = request.security(syminfo.tickerid, zoneTF, f_atrH(), lookahead = barmerge.lookahead_off)
+htTime  = request.security(syminfo.tickerid, zoneTF, f_htTime(), lookahead = barmerge.lookahead_off)
+
+// নতুন HTF bar শুরু হলেই pivot একবার নথিভুক্ত হবে (একই pivot বারবার নয়)
+newHtBar = ta.change(htTime) != 0
+
+var float ph1 = na   // সর্বশেষ pivot high
+var float ph2 = na   // তার আগের pivot high
+var float pl1 = na   // সর্বশেষ pivot low
+var float pl2 = na   // তার আগের pivot low
+var bool resUsed = false
+var bool resBroken = false
+var bool supUsed = false
+var bool supBroken = false
+
+if newHtBar and not na(pivHigh)
+    ph2 := ph1
+    ph1 := pivHigh
+    resUsed := false
+    resBroken := false
+
+if newHtBar and not na(pivLow)
+    pl2 := pl1
+    pl1 := pivLow
+    supUsed := false
+    supBroken := false
+
+// Zone হিসাব (backtest হুবহু)
+resValid = not na(ph1) and not na(ph2) and not na(atrH) and math.abs(ph1 - ph2) <= tolerance * atrH
+resTop   = resValid ? math.max(ph1, ph2) : na
+resBot   = resValid ? math.min(ph1, ph2) - padding * atrH : na
+supValid = not na(pl1) and not na(pl2) and not na(atrH) and math.abs(pl1 - pl2) <= tolerance * atrH
+supBot   = supValid ? math.min(pl1, pl2) : na
+supTop   = supValid ? math.max(pl1, pl2) + padding * atrH : na
+
+// Zone ভাঙলে বাতিল (position খোলা থাকলেও এই হিসাব চলবে)
+if resValid and close > resTop + breakMult * atrH
+    resBroken := true
+if supValid and close < supBot - breakMult * atrH
+    supBroken := true
+
+// ---------------- Rejection / Engulfing candle ----------------
+candleRange = high - low
+upperWick   = high - math.max(open, close)
+lowerWick   = math.min(open, close) - low
+engSell = close < open and close[1] > open[1] and close < open[1]
+engBuy  = close > open and close[1] < open[1] and close > open[1]
+rejSell = close < open and ((candleRange > 0 and upperWick / candleRange >= wickRatio) or engSell)
+rejBuy  = close > open and ((candleRange > 0 and lowerWick / candleRange >= wickRatio) or engBuy)
+
+// ---------------- Session ----------------
+inSession = not useSession or not na(time(timeframe.period, sessInput, "Asia/Riyadh"))
+
+// ---------------- Signal ----------------
+atrChart = ta.atr(atrLen)
+flat = strategy.position_size == 0
+
+sellTouch = resValid and not resUsed and not resBroken and high >= resBot and high <= resTop and rejSell
+buyTouch  = supValid and not supUsed and not supBroken and low <= supTop and low >= supBot and rejBuy
+
+trendSellOk = not useTrend or downTrend
+trendBuyOk  = not useTrend or upTrend
+
+riyadhHour = hour(time, "Asia/Riyadh")
+btcLondonBlock = isBtc and btcNoLondon and riyadhHour >= 11 and riyadhHour < 16
+goldEngulfBlockSell = isGold and goldEngulfOnly and not engSell
+goldEngulfBlockBuy  = isGold and goldEngulfOnly and not engBuy
+sellSignal = enableSell and sellTouch and trendSellOk and adxOk and inSession and flat and not btcLondonBlock and not goldEngulfBlockSell
+buySignal  = (isGold ? goldEnableBuy : isBtc ? btcEnableBuy : true) and buyTouch and trendBuyOk and adxOk and inSession and flat and not btcLondonBlock and not goldEngulfBlockBuy
+
+// BUY/SELL label drawLevels-এ candle-এর গায়ে fixed (Trade Bites-এর মতো)
+
+// ---------------- Entry / SL / TP ----------------
+var line[] levelLines = array.new<line>()
+var label[] levelLabels = array.new<label>()
+
+drawLevels(dirText, entry, sl, tp, col) =>
+    if showLevels
+        // পুরোনোটার মতো: ছোট label entry candle-এর গায়ে, SL/TP-তে ছোট dashed line
+        lb = label.new(bar_index, dirText == "BUY" ? low : high, dirText,
+             xloc = xloc.bar_index, yloc = yloc.price, color = col,
+             style = dirText == "BUY" ? label.style_label_up : label.style_label_down,
+             textcolor = color.white, size = size.normal)
+        array.push(levelLabels, lb)
+        l2 = line.new(bar_index, sl, bar_index + 25, sl, xloc = xloc.bar_index, extend = extend.none, color = color.red, style = line.style_dashed, width = 1)
+        l3 = line.new(bar_index, tp, bar_index + 25, tp, xloc = xloc.bar_index, extend = extend.none, color = color.green, style = line.style_dashed, width = 1)
+        array.push(levelLines, l2)
+        array.push(levelLines, l3)
+        while array.size(levelLines) > 40
+            line.delete(array.shift(levelLines))
+        while array.size(levelLabels) > 20
+            label.delete(array.shift(levelLabels))
+    true
+
+if buySignal
+    entry = close
+    sl = supBot - slBuffer * atrChart
+    riskDist = entry - sl
+    if riskDist > 0
+        tp = entry + rr * riskDist
+        qty = strategy.equity * riskPct / 100.0 / riskDist
+        strategy.entry("BUY", strategy.long, qty = qty)
+        strategy.exit("BUY exit", "BUY", stop = sl, limit = tp)
+        supUsed := true
+        drawLevels("BUY", entry, sl, tp, color.green)
+        alert("P03 BUY signal\n" + syminfo.ticker + " " + timeframe.period +
+              "\nBUY এখানে: " + str.tostring(entry, format.mintick) +
+              "\nSL এখানে: " + str.tostring(sl, format.mintick) +
+              "\nTP এখানে: " + str.tostring(tp, format.mintick),
+              alert.freq_once_per_bar_close)
+
+if sellSignal
+    entry = close
+    sl = resTop + slBuffer * atrChart
+    riskDist = sl - entry
+    if riskDist > 0
+        tp = entry - rr * riskDist
+        qty = strategy.equity * riskPct / 100.0 / riskDist
+        strategy.entry("SELL", strategy.short, qty = qty)
+        strategy.exit("SELL exit", "SELL", stop = sl, limit = tp)
+        resUsed := true
+        drawLevels("SELL", entry, sl, tp, color.red)
+        alert("P03 SELL signal\n" + syminfo.ticker + " " + timeframe.period +
+              "\nSELL এখানে: " + str.tostring(entry, format.mintick) +
+              "\nSL এখানে: " + str.tostring(sl, format.mintick) +
+              "\nTP এখানে: " + str.tostring(tp, format.mintick),
+              alert.freq_once_per_bar_close)
+
+// ---------------- Zone box ----------------
+var box resBox = na
+var box supBox = na
+
+if showZones and barstate.islast
+    if not na(resBox)
+        box.delete(resBox)
+        resBox := na
+    if not na(supBox)
+        box.delete(supBox)
+        supBox := na
+    if resValid and not resBroken and not resUsed
+        resBox := box.new(bar_index - 50, resTop, bar_index + 25, resBot,
+             border_color = color.new(color.red, 30), bgcolor = color.new(color.red, 88))
+    if supValid and not supBroken and not supUsed
+        supBox := box.new(bar_index - 50, supTop, bar_index + 25, supBot,
+             border_color = color.new(color.green, 30), bgcolor = color.new(color.green, 88))
+
+// ---------------- Trend EMA (chart-এ শুধু দেখার জন্য নয়, table-এ তথ্য) ----------------
+var table info = table.new(position.top_right, 2, 4, bgcolor = color.new(color.black, 20))
+
+if showTable and barstate.islast
+    trendText = upTrend ? "UPTREND (শুধু BUY)" : downTrend ? "DOWNTREND (শুধু SELL)" : "—"
+    trendCol  = upTrend ? color.green : downTrend ? color.red : color.gray
+    table.cell(info, 0, 0, "Trend (" + trendTF + ")", text_color = color.white)
+    table.cell(info, 1, 0, trendText, text_color = trendCol)
+    table.cell(info, 0, 1, "ADX (" + trendTF + ")", text_color = color.white)
+    table.cell(info, 1, 1, na(adxH) ? "—" : str.tostring(adxH, "#.0") + (adxOk ? " ✓" : " ✗ (trade নয়)"),
+         text_color = adxOk ? color.green : color.orange)
+    table.cell(info, 0, 2, "Resistance zone", text_color = color.white)
+    table.cell(info, 1, 2, resValid ? (resBroken ? "ভেঙে গেছে" : resUsed ? "ব্যবহৃত" : str.tostring(resBot, format.mintick) + " – " + str.tostring(resTop, format.mintick)) : "নেই",
+         text_color = color.white)
+    table.cell(info, 0, 3, "Support zone", text_color = color.white)
+    table.cell(info, 1, 3, supValid ? (supBroken ? "ভেঙে গেছে" : supUsed ? "ব্যবহৃত" : str.tostring(supBot, format.mintick) + " – " + str.tostring(supTop, format.mintick)) : "নেই",
+         text_color = color.white)
