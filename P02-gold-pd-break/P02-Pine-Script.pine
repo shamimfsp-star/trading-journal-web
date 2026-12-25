@@ -1,0 +1,24 @@
+//@version=6
+// P02 | Gold PD Break — Previous-Day Level Break Continuation
+// নিয়ম: 1h EMA50>EMA200 হলে শুধু BUY (15m close > previous day high)
+//        1h EMA50<EMA200 হলে শুধু SELL (15m close < previous day low)
+// SL: previous-day midpoint / 1.5 ATR (cap 2 ATR), TP 2R
+strategy("P02 Gold PD Break", overlay=true, pyramiding=0, process_orders_on_close=true)
+ema50 = ta.ema(close, 50)
+ema200 = ta.ema(close, 200)
+[pdHigh, pdLow] = request.security(syminfo.tickerid, "D", [high[1], low[1]], lookahead=barmerge.lookahead_off)
+[hEma50, hEma200] = request.security(syminfo.tickerid, "60", [ta.ema(close,50)[1], ta.ema(close,200)[1]], lookahead=barmerge.lookahead_off)
+atr = ta.atr(14)
+longCond = hEma50 > hEma200 and ta.crossover(close, pdHigh)
+shortCond = hEma50 < hEma200 and ta.crossunder(close, pdLow)
+mid = (pdHigh + pdLow) / 2
+longSL = math.max(mid, close - 1.5*atr)
+shortSL = math.min(mid, close + 1.5*atr)
+if longCond and strategy.position_size == 0
+    strategy.entry("P02 BUY", strategy.long)
+    strategy.exit("P02 BUY TP/SL", "P02 BUY", stop=longSL, limit=close + 2*(close-longSL))
+if shortCond and strategy.position_size == 0
+    strategy.entry("P02 SELL", strategy.short)
+    strategy.exit("P02 SELL TP/SL", "P02 SELL", stop=shortSL, limit=close - 2*(shortSL-close))
+plot(pdHigh, "Previous Day High", color.red)
+plot(pdLow, "Previous Day Low", color.green)

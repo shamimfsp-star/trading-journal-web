@@ -1,0 +1,194 @@
+//@version=6
+strategy("Shamim Gold EMA Pullback + ADX", overlay=true,
+     initial_capital=100000,
+     currency=currency.USD,
+     process_orders_on_close=false,
+     calc_on_every_tick=false,
+     pyramiding=0,
+     commission_type=strategy.commission.cash_per_contract,
+     commission_value=0,
+     slippage=2)
+
+// ===================== Inputs =====================
+emaFastLen   = input.int(20, "Fast EMA", minval=1, group="Trend")
+emaMidLen    = input.int(50, "Middle EMA", minval=1, group="Trend")
+emaSlowLen   = input.int(200, "Slow EMA", minval=1, group="Trend")
+adxLen       = input.int(14, "ADX Length", minval=1, group="Trend")
+adxMin       = input.float(30.0, "Minimum ADX", minval=0, step=0.5, group="Trend")
+
+atrLen       = input.int(14, "ATR Length", minval=1, group="Setup")
+pullbackBars = input.int(5, "Pullback Lookback Bars", minval=1, group="Setup")
+touchAtr     = input.float(0.20, "EMA Touch Tolerance (ATR)", minval=0, step=0.05, group="Setup")
+stopBufferAtr= input.float(0.0, "Stop Buffer (ATR)", minval=0, step=0.05, group="Setup")
+maxStopAtr   = input.float(2.0, "Maximum Stop Distance (ATR)", minval=0.5, step=0.25, group="Setup")
+targetR      = input.float(1.5, "Target (R)", minval=0.1, step=0.1, group="Setup")
+
+qtyMode      = input.string("Fixed Quantity (for TradingView backtest)", "Order Size Mode",
+     options=["Fixed Quantity (for TradingView backtest)", "Risk Percent"], group="Risk")
+fixedQty     = input.float(1.0, "Fixed Quantity", minval=0.0001, step=0.01, group="Risk")
+riskPercent  = input.float(0.5, "Risk Per Trade (%)", minval=0.01, step=0.1, group="Risk")
+maxTradesDay = input.int(1, "Maximum Trades Per Day", minval=1, group="Risk")
+useSession   = input.bool(true, "Use London/New York Session Filter", group="Risk")
+tradeSession = input.session("1100-0100", "Trading Session (Asia/Riyadh)", group="Risk")
+allowLong    = input.bool(true, "Allow BUY", group="Risk")
+allowShort   = input.bool(true, "Allow SELL", group="Risk")
+newsBlock    = input.bool(false, "Block Entries Now (turn ON near big news)", group="Risk")
+
+startDate    = input.time(timestamp("2026-01-01T00:00:00+03:00"), "Backtest Start", group="Backtest")
+endDate      = input.time(timestamp("2030-01-01T00:00:00+03:00"), "Backtest End", group="Backtest")
+
+// ===================== Indicators =====================
+emaFast = ta.ema(close, emaFastLen)
+emaMid  = ta.ema(close, emaMidLen)
+emaSlow = ta.ema(close, emaSlowLen)
+atr     = ta.atr(atrLen)
+[plusDI, minusDI, adx] = ta.dmi(adxLen, adxLen)
+
+plot(emaFast, "EMA 20", color=color.new(color.orange, 0), linewidth=2)
+plot(emaMid, "EMA 50", color=color.new(color.blue, 0), linewidth=2)
+plot(emaSlow, "EMA 200", color=color.new(color.purple, 0), linewidth=2)
+
+// ===================== Session and daily limit =====================
+inSession = not useSession or not na(time(timeframe.period, tradeSession, "Asia/Riyadh"))
+inDateRange = time >= startDate and time <= endDate
+
+var int tradesToday = 0
+var int lastDay = na
+currentDay = dayofmonth(time, "Asia/Riyadh")
+if na(lastDay) or currentDay != lastDay
+    tradesToday := 0
+    lastDay := currentDay
+
+if strategy.position_size != 0 and strategy.position_size[1] == 0
+    tradesToday += 1
+
+canTrade = inSession and inDateRange and not newsBlock and
+     strategy.position_size == 0 and tradesToday < maxTradesDay and
+     bar_index > emaSlowLen and not na(atr) and atr > 0
+
+// ===================== Setup logic =====================
+bullTrend = emaFast > emaMid and emaMid > emaSlow and adx > adxMin
+bearTrend = emaFast < emaMid and emaMid < emaSlow and adx > adxMin
+
+recentLow = ta.lowest(low, pullbackBars)
+recentHigh = ta.highest(high, pullbackBars)
+
+bullPullbackTouched = ta.lowest(low - emaFast, pullbackBars) <= touchAtr * atr
+bearPullbackTouched = ta.highest(emaFast - high, pullbackBars) <= touchAtr * atr
+
+bullConfirmation = close > open and close > high[1] and close > emaFast
+bearConfirmation = close < open and close < low[1] and close < emaFast
+
+longSignal = canTrade and allowLong and bullTrend and bullPullbackTouched and bullConfirmation
+shortSignal = canTrade and allowShort and bearTrend and bearPullbackTouched and bearConfirmation
+
+longStop = math.max(recentLow - stopBufferAtr * atr, close - maxStopAtr * atr)
+shortStop = math.min(recentHigh + stopBufferAtr * atr, close + maxStopAtr * atr)
+
+// Quantity is calculated from the signal close. Actual entry is next bar open,
+// so realised risk can differ slightly. Check broker contract size before live use.
+longRiskDistance = close - longStop
+shortRiskDistance = shortStop - close
+riskCash = strategy.equity * riskPercent / 100.0
+
+longQty = qtyMode == "Fixed Quantity (for TradingView backtest)" ? fixedQty : longRiskDistance > 0 ? riskCash / longRiskDistance : na
+shortQty = qtyMode == "Fixed Quantity (for TradingView backtest)" ? fixedQty : shortRiskDistance > 0 ? riskCash / shortRiskDistance : na
+
+longTarget = close + targetR * longRiskDistance
+shortTarget = close - targetR * shortRiskDistance
+
+// Reject stops that are too small or too large compared with ATR.
+longStopOk = longRiskDistance >= 0.35 * atr and longRiskDistance <= 3.5 * atr
+shortStopOk = shortRiskDistance >= 0.35 * atr and shortRiskDistance <= 3.5 * atr
+
+if longSignal and longStopOk and not na(longQty)
+    strategy.entry("Gold BUY", strategy.long, qty=longQty,
+         comment="EMA Pullback + ADX BUY")
+    strategy.exit("Gold BUY Exit", from_entry="Gold BUY",
+         stop=longStop, limit=longTarget,
+         comment_profit="Target 1.5R", comment_loss="Stop Loss")
+    alert("Gold BUY setup: EMA Pullback + ADX. Check broker chart, spread and news before entry.",
+         alert.freq_once_per_bar_close)
+
+if shortSignal and shortStopOk and not na(shortQty)
+    strategy.entry("Gold SELL", strategy.short, qty=shortQty,
+         comment="EMA Pullback + ADX SELL")
+    strategy.exit("Gold SELL Exit", from_entry="Gold SELL",
+         stop=shortStop, limit=shortTarget,
+         comment_profit="Target 1.5R", comment_loss="Stop Loss")
+    alert("Gold SELL setup: EMA Pullback + ADX. Check broker chart, spread and news before entry.",
+         alert.freq_once_per_bar_close)
+
+
+// ===================== Entry / Stop Loss / Take Profit lines =====================
+showTradeLines = input.bool(true, "Show Entry, Stop Loss and Take Profit Lines", group="Visuals")
+
+var line entryLine = na
+var line stopLine = na
+var line targetLine = na
+var label entryLabel = na
+var label stopLabel = na
+var label targetLabel = na
+var box riskBox = na
+var box rewardBox = na
+
+bool drawNow = showTradeLines and ((longSignal and longStopOk) or (shortSignal and shortStopOk))
+float drawEntry = longSignal ? close : close
+float drawStop = longSignal ? longStop : shortStop
+float drawTarget = longSignal ? longTarget : shortTarget
+
+if drawNow
+    line.delete(entryLine)
+    line.delete(stopLine)
+    line.delete(targetLine)
+    label.delete(entryLabel)
+    label.delete(stopLabel)
+    label.delete(targetLabel)
+    box.delete(riskBox)
+    box.delete(rewardBox)
+
+    entryLine := line.new(bar_index, drawEntry, bar_index + 25, drawEntry,
+         color=color.new(color.blue, 0), width=2, style=line.style_solid)
+    stopLine := line.new(bar_index, drawStop, bar_index + 25, drawStop,
+         color=color.new(color.red, 0), width=2, style=line.style_dashed)
+    targetLine := line.new(bar_index, drawTarget, bar_index + 25, drawTarget,
+         color=color.new(color.green, 0), width=2, style=line.style_dashed)
+
+    riskBox := box.new(bar_index, math.max(drawEntry, drawStop), bar_index + 25, math.min(drawEntry, drawStop),
+         border_color=color.new(color.red, 70), bgcolor=color.new(color.red, 90))
+    rewardBox := box.new(bar_index, math.max(drawEntry, drawTarget), bar_index + 25, math.min(drawEntry, drawTarget),
+         border_color=color.new(color.green, 70), bgcolor=color.new(color.green, 90))
+    entryLabel := label.new(bar_index + 1, drawEntry,
+         "ENTRY " + str.tostring(drawEntry, format.mintick),
+         style=label.style_label_right, color=color.blue, textcolor=color.white, size=size.small)
+    stopLabel := label.new(bar_index + 1, drawStop,
+         "STOP LOSS " + str.tostring(drawStop, format.mintick),
+         style=label.style_label_right, color=color.red, textcolor=color.white, size=size.small)
+    targetLabel := label.new(bar_index + 1, drawTarget,
+         "TAKE PROFIT " + str.tostring(drawTarget, format.mintick),
+         style=label.style_label_right, color=color.green, textcolor=color.white, size=size.small)
+
+// ===================== Visuals =====================
+plotshape(longSignal and longStopOk, title="BUY Setup", style=shape.triangleup,
+     location=location.belowbar, color=color.new(color.green, 0), size=size.small,
+     text="BUY")
+plotshape(shortSignal and shortStopOk, title="SELL Setup", style=shape.triangledown,
+     location=location.abovebar, color=color.new(color.red, 0), size=size.small,
+     text="SELL")
+
+var table info = table.new(position.top_right, 2, 5, bgcolor=color.new(color.black, 20))
+if barstate.islast
+    table.cell(info, 0, 0, "ADX", text_color=color.white)
+    table.cell(info, 1, 0, str.tostring(adx, "#.0"), text_color=adx > adxMin ? color.lime : color.red)
+    table.cell(info, 0, 1, "Trend", text_color=color.white)
+    table.cell(info, 1, 1, bullTrend ? "BUY" : bearTrend ? "SELL" : "NO TRADE",
+         text_color=bullTrend ? color.lime : bearTrend ? color.red : color.yellow)
+    table.cell(info, 0, 2, "Session", text_color=color.white)
+    table.cell(info, 1, 2, inSession ? "OPEN" : "CLOSED",
+         text_color=inSession ? color.lime : color.red)
+    table.cell(info, 0, 3, "Trades Today", text_color=color.white)
+    table.cell(info, 1, 3, str.tostring(tradesToday) + "/" + str.tostring(maxTradesDay),
+         text_color=color.white)
+    table.cell(info, 0, 4, "News Block", text_color=color.white)
+    table.cell(info, 1, 4, newsBlock ? "ON" : "OFF",
+         text_color=newsBlock ? color.red : color.lime)
